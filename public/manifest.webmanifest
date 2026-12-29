@@ -1,0 +1,13 @@
+{
+  "name": "BurstProof — API Rate-Limit Burst Simulator & Edge Cross-Compiler",
+  "short_name": "BurstProof",
+  "description": "100% non-AI multi-algorithm API rate-limit simulator (Fixed Window, Sliding Window, Token Bucket, Leaky Bucket) with boundary-leak tests & Nginx/Cloudflare/Envoy/Redis Lua compiler.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#160B18",
+  "theme_color": "#BE123C",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
