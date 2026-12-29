@@ -1,6 +1,6 @@
 {
   "name": "burstproof",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "100% non-AI multi-algorithm API rate-limit simulator (Fixed Window, Sliding Window, Token Bucket, Leaky Bucket) with boundary-leak tests & Nginx/Cloudflare/Envoy/Redis Lua compiler.",

@@ -1,10 +1,14 @@
 export type AlgorithmId =
   | 'fixed_window'
   | 'sliding_window'
+  | 'sliding_log'
   | 'token_bucket'
   | 'leaky_bucket';
 
-export type EdgeTarget = 'nginx' | 'cloudflare' | 'envoy' | 'redis';
+export type EdgeTarget = 'nginx' | 'cloudflare' | 'envoy' | 'redis' | 'traefik' | 'haproxy';
+
+export type KeyScope = 'global' | 'per_client';
+export type RetryMode = 'none' | 'immediate' | 'exp_jitter';
 
 export interface RequestEvent {
   id: number;
@@ -18,6 +22,8 @@ export interface RateLimitPolicy {
   windowSec: number;
   burst: number;
   keyLabel?: string;
+  scope?: KeyScope;
+  retryMode?: RetryMode;
 }
 
 export interface RequestDecision {

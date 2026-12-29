@@ -6,13 +6,15 @@ import {
   Code2,
   Copy,
   Download,
+  Layers,
   ListChecks,
   Moon,
+  Share2,
   ShieldAlert,
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { AlgorithmId, EdgeTarget, RateLimitPolicy } from './types';
+import type { AlgorithmId, EdgeTarget, KeyScope, RateLimitPolicy, RetryMode } from './types';
 import { simulateAll } from './lib/rateLimitEngine';
 import { TRAFFIC_PRESETS, parseCustomTrace } from './lib/trafficPresets';
 import { compileAllEdgeConfigs } from './lib/edgeCompiler';
@@ -29,20 +31,59 @@ function downloadText(filename: string, content: string): void {
   URL.revokeObjectURL(url);
 }
 
+function readInitialHashState(): { presetId: string; policy: RateLimitPolicy } {
+  const def = { presetId: 'boundary-2x', policy: { ...TRAFFIC_PRESETS[0].recommendedPolicy, scope: 'global' as KeyScope, retryMode: 'none' as RetryMode } };
+  try {
+    const raw = window.location.hash.replace(/^#/, '');
+    if (!raw) return def;
+    const sp = new URLSearchParams(raw);
+    const p = sp.get('preset');
+    const found = TRAFFIC_PRESETS.find((t) => t.id === p) ?? TRAFFIC_PRESETS[0];
+    return {
+      presetId: found.id,
+      policy: {
+        limit: Math.max(1, Number(sp.get('limit')) || found.recommendedPolicy.limit),
+        windowSec: Math.max(1, Number(sp.get('window')) || found.recommendedPolicy.windowSec),
+        burst: Math.max(0, Number(sp.get('burst') ?? found.recommendedPolicy.burst)),
+        scope: sp.get('scope') === 'per_client' ? 'per_client' : 'global',
+        retryMode: sp.get('retry') === 'immediate' ? 'immediate' : sp.get('retry') === 'exp_jitter' ? 'exp_jitter' : 'none',
+        keyLabel: found.recommendedPolicy.keyLabel,
+      },
+    };
+  } catch {
+    return def;
+  }
+}
+
 export function App() {
+  const initial = useMemo(() => readInitialHashState(), []);
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [activeTab, setActiveTab] = useState<TabId>('simulator');
-  const [presetId, setPresetId] = useState<string>('boundary-2x');
+  const [presetId, setPresetId] = useState<string>(initial.presetId);
   const [selectedAlgo, setSelectedAlgo] = useState<AlgorithmId>('fixed_window');
-  const [policy, setPolicy] = useState<RateLimitPolicy>({ ...TRAFFIC_PRESETS[0].recommendedPolicy });
+  const [policy, setPolicy] = useState<RateLimitPolicy>(initial.policy);
+  const [compareLanes, setCompareLanes] = useState<boolean>(false);
   const [customTraceText, setCustomTraceText] = useState<string>('');
   const [useCustomTrace, setUseCustomTrace] = useState<boolean>(false);
   const [traceError, setTraceError] = useState<string>('');
-  const [copiedTarget, setCopiedTarget] = useState<EdgeTarget | 'cli' | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<EdgeTarget | 'cli' | 'share' | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    const sp = new URLSearchParams();
+    sp.set('preset', presetId);
+    sp.set('limit', String(policy.limit));
+    sp.set('window', String(policy.windowSec));
+    sp.set('burst', String(policy.burst));
+    sp.set('scope', policy.scope ?? 'global');
+    sp.set('retry', policy.retryMode ?? 'none');
+    try {
+      window.history.replaceState(null, '', `#${sp.toString()}`);
+    } catch { /* ignore */ }
+  }, [presetId, policy]);
 
   const activePreset = useMemo(
     () => TRAFFIC_PRESETS.find((p) => p.id === presetId) ?? TRAFFIC_PRESETS[0],
@@ -71,19 +112,27 @@ export function App() {
     setPresetId(id);
     setUseCustomTrace(false);
     setTraceError('');
-    setPolicy({ ...next.recommendedPolicy });
+    setPolicy((prev) => ({
+      ...next.recommendedPolicy,
+      scope: prev.scope ?? 'global',
+      retryMode: prev.retryMode ?? 'none',
+    }));
   };
 
   const handleLoadDemo = (clean: boolean) => {
     const target = clean ? 'clean-paced' : 'boundary-2x';
-    handleSelectPreset(target);
+    const next = TRAFFIC_PRESETS.find((p) => p.id === target)!;
+    setPresetId(target);
+    setUseCustomTrace(false);
+    setTraceError('');
+    setPolicy({ ...next.recommendedPolicy, scope: 'global', retryMode: 'none' });
   };
 
   const handleApplyCustomTrace = () => {
     try {
       const parsed = parseCustomTrace(customTraceText);
       if (parsed.length === 0) {
-        setTraceError('No valid timestamp rows found. Use CSV (timeSec,clientId) or JSON array.');
+        setTraceError('No valid timestamp rows found. Use CSV, JSON array, or Nginx/ISO access logs.');
         return;
       }
       setTraceError('');
@@ -93,7 +142,7 @@ export function App() {
     }
   };
 
-  const handleCopy = (target: EdgeTarget | 'cli', text: string) => {
+  const handleCopy = (target: EdgeTarget | 'cli' | 'share', text: string) => {
     void navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedTarget(target);
     window.setTimeout(() => setCopiedTarget((cur) => (cur === target ? null : cur)), 1400);
@@ -114,8 +163,8 @@ export function App() {
   const barStep = plotW / Math.max(1, selectedResult.timeline.length);
   const barW = Math.max(8, Math.min(26, barStep - 6));
 
-  const cliSnippet = `npx burstproof simulate trace.csv --limit ${policy.limit} --window ${policy.windowSec} --burst ${policy.burst} --fail-on leak
-npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.windowSec} --burst ${policy.burst}`;
+  const cliSnippet = `npx burstproof simulate trace.csv --limit ${policy.limit} --window ${policy.windowSec} --burst ${policy.burst} --scope ${policy.scope ?? 'global'} --fail-on leak
+npx burstproof compile --target traefik --limit ${policy.limit} --window ${policy.windowSec} --burst ${policy.burst}`;
 
   const leakBadgeCount = report.leakingAlgorithms.length;
 
@@ -159,6 +208,10 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
         </nav>
 
         <div className="topbar-actions">
+          <button type="button" className="btn small" onClick={() => handleCopy('share', window.location.href)}>
+            {copiedTarget === 'share' ? <Check size={13} /> : <Share2 size={13} />}
+            {copiedTarget === 'share' ? 'Copied' : 'Share'}
+          </button>
           <button type="button" className="btn small" onClick={() => handleLoadDemo(true)}>
             Clean Demo
           </button>
@@ -188,7 +241,7 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
           <div className="kpi-card">
             <div className="kpi-label">Policy Envelope</div>
             <div className="kpi-value">{policy.limit} / {policy.windowSec}s</div>
-            <div className="kpi-note">Burst allowance: +{policy.burst} req</div>
+            <div className="kpi-note">Burst: +{policy.burst} · {(policy.scope ?? 'global') === 'per_client' ? 'Per-Client Key' : 'Global Key'}</div>
           </div>
           <div className="kpi-card">
             <div className="kpi-label">Selected Peak Rolling</div>
@@ -198,9 +251,9 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
             <div className="kpi-note">{selectedResult.peakBurstRatio}x limit ({selectedResult.shortName})</div>
           </div>
           <div className="kpi-card">
-            <div className="kpi-label">Trace Volume</div>
-            <div className="kpi-value">{report.totalRequests}</div>
-            <div className="kpi-note">{report.durationSec}s window · Fairness {selectedResult.fairnessIndex}</div>
+            <div className="kpi-label">Simulated Decisions</div>
+            <div className="kpi-value">{selectedResult.total}</div>
+            <div className="kpi-note">{report.durationSec}s · Fairness {selectedResult.fairnessIndex}</div>
           </div>
         </section>
 
@@ -216,11 +269,7 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
               <div className="controls-grid">
                 <label className="field">
                   Traffic Preset
-                  <select
-                    className="select"
-                    value={presetId}
-                    onChange={(e) => handleSelectPreset(e.target.value)}
-                  >
+                  <select className="select" value={presetId} onChange={(e) => handleSelectPreset(e.target.value)}>
                     {TRAFFIC_PRESETS.map((p) => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
@@ -228,43 +277,47 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
                 </label>
 
                 <label className="field">
+                  Key Scope
+                  <select
+                    className="select"
+                    value={policy.scope ?? 'global'}
+                    onChange={(e) => setPolicy((p) => ({ ...p, scope: e.target.value as KeyScope }))}
+                  >
+                    <option value="global">Global Shared Bucket</option>
+                    <option value="per_client">Per-Client Key Isolation</option>
+                  </select>
+                </label>
+
+                <label className="field">
+                  429 Retry Mode
+                  <select
+                    className="select"
+                    value={policy.retryMode ?? 'none'}
+                    onChange={(e) => setPolicy((p) => ({ ...p, retryMode: e.target.value as RetryMode }))}
+                  >
+                    <option value="none">No Retries</option>
+                    <option value="immediate">Immediate (+0.25s storm)</option>
+                    <option value="exp_jitter">Exp Backoff + Jitter</option>
+                  </select>
+                </label>
+
+                <label className="field">
                   Rate Limit: <span className="mono">{policy.limit} req</span>
-                  <input
-                    type="range"
-                    min={2}
-                    max={40}
-                    step={1}
-                    value={policy.limit}
-                    onChange={(e) => setPolicy((p) => ({ ...p, limit: Number(e.target.value) }))}
-                  />
+                  <input type="range" min={2} max={40} step={1} value={policy.limit} onChange={(e) => setPolicy((p) => ({ ...p, limit: Number(e.target.value) }))} />
                 </label>
 
                 <label className="field">
                   Window Size: <span className="mono">{policy.windowSec}s</span>
-                  <input
-                    type="range"
-                    min={2}
-                    max={60}
-                    step={1}
-                    value={policy.windowSec}
-                    onChange={(e) => setPolicy((p) => ({ ...p, windowSec: Number(e.target.value) }))}
-                  />
+                  <input type="range" min={2} max={60} step={1} value={policy.windowSec} onChange={(e) => setPolicy((p) => ({ ...p, windowSec: Number(e.target.value) }))} />
                 </label>
 
                 <label className="field">
                   Burst Headroom: <span className="mono">+{policy.burst} req</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={20}
-                    step={1}
-                    value={policy.burst}
-                    onChange={(e) => setPolicy((p) => ({ ...p, burst: Number(e.target.value) }))}
-                  />
+                  <input type="range" min={0} max={20} step={1} value={policy.burst} onChange={(e) => setPolicy((p) => ({ ...p, burst: Number(e.target.value) }))} />
                 </label>
               </div>
               <p className="muted" style={{ marginBottom: 0 }}>
-                {useCustomTrace ? 'Simulating your locally parsed CSV/JSON trace. Nothing leaves this browser.' : activePreset.description}
+                {useCustomTrace ? 'Simulating your locally parsed CSV / JSON / access-log trace. Nothing leaves this browser.' : activePreset.description}
               </p>
             </section>
 
@@ -295,60 +348,100 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
               <div className="card-head">
                 <h2 className="card-title">
                   {selectedResult.hasLeak ? <ShieldAlert size={16} /> : <CheckCircle2 size={16} />}
-                  Allowed vs 429 Timeline — {selectedResult.name}
+                  {compareLanes ? 'All 5 Algorithms — Synchronized Timelines' : `Allowed vs 429 Timeline — ${selectedResult.name}`}
                 </h2>
-                <div className="legend-row">
-                  <span><span className="legend-dot" style={{ background: 'var(--pass)' }} />Allowed (200)</span>
-                  <span><span className="legend-dot" style={{ background: 'var(--fail)' }} />Throttled (429)</span>
+                <div className="row-actions">
+                  <button type="button" className="btn small" onClick={() => setCompareLanes((c) => !c)}>
+                    <Layers size={13} /> {compareLanes ? 'Single Chart' : 'Compare All 5 Lanes'}
+                  </button>
+                  <div className="legend-row">
+                    <span><span className="legend-dot" style={{ background: 'var(--pass)' }} />Allowed (200)</span>
+                    <span><span className="legend-dot" style={{ background: 'var(--fail)' }} />Throttled (429)</span>
+                  </div>
                 </div>
               </div>
-              <div className="chart-box">
-                <svg
-                  viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-                  width="100%"
-                  style={{ maxWidth: '100%', minWidth: 520, height: 'auto', display: 'block' }}
-                  role="img"
-                  aria-label={`${selectedResult.name} allowed versus throttled request counts per second`}
-                >
-                  {Array.from(new Set([0, 0.25, 0.5, 0.75, 1].map((frac) => Math.round(maxBucket * frac)))).map((tickVal) => {
-                    const y = padT + plotH * (1 - tickVal / maxBucket);
+
+              {compareLanes ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {report.results.map((lane) => {
+                    const laneMax = Math.max(1, ...lane.timeline.map((b) => b.allowed + b.throttled));
+                    const lw = Math.max(600, lane.timeline.length * 24 + 48);
+                    const step = (lw - 48) / Math.max(1, lane.timeline.length);
                     return (
-                      <g key={tickVal}>
-                        <line x1={padL} y1={y} x2={svgWidth - padR} y2={y} stroke="var(--border)" strokeDasharray={tickVal === 0 ? undefined : '3 3'} />
-                        <text x={padL - 6} y={y + 4} textAnchor="end" fontSize={10} fill="var(--muted)">{tickVal}</text>
-                      </g>
+                      <div key={lane.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}>
+                        <div className="issue-head" style={{ marginBottom: 4 }}>
+                          <span style={{ fontSize: 12.5 }}>{lane.name}</span>
+                          <span className={`pill ${lane.hasLeak ? 'fail' : 'pass'}`}>
+                            {lane.allowed}/{lane.throttled} · Peak {lane.maxRollingWindowCount} ({lane.peakBurstRatio}x)
+                          </span>
+                        </div>
+                        <svg viewBox={`0 0 ${lw} 58`} width="100%" style={{ display: 'block', height: 'auto' }} role="img" aria-label={`${lane.name} mini timeline`}>
+                          {lane.timeline.map((b, idx) => {
+                            const x = 16 + idx * step;
+                            const bw = Math.max(6, Math.min(20, step - 4));
+                            const ah = (b.allowed / laneMax) * 44;
+                            const th = (b.throttled / laneMax) * 44;
+                            return (
+                              <g key={b.sec}>
+                                {ah > 0 && <rect x={x} y={50 - ah} width={bw} height={ah} rx={1.5} fill="var(--pass)" />}
+                                {th > 0 && <rect x={x} y={50 - ah - th} width={bw} height={th} rx={1.5} fill="var(--fail)" />}
+                              </g>
+                            );
+                          })}
+                        </svg>
+                      </div>
                     );
                   })}
-                  {selectedResult.timeline.map((bucket, idx) => {
-                    const x = padL + idx * barStep + (barStep - barW) / 2;
-                    const allowedH = (bucket.allowed / maxBucket) * plotH;
-                    const throttledH = (bucket.throttled / maxBucket) * plotH;
-                    const allowedY = padT + plotH - allowedH;
-                    const throttledY = allowedY - throttledH;
-                    const isWindowEdge = bucket.sec > 0 && bucket.sec % policy.windowSec === 0;
-                    return (
-                      <g key={bucket.sec}>
-                        {isWindowEdge && (
-                          <line x1={padL + idx * barStep} y1={padT} x2={padL + idx * barStep} y2={padT + plotH} stroke="var(--warn)" strokeWidth={1.5} strokeDasharray="4 3" />
-                        )}
-                        {allowedH > 0 && (
-                          <rect x={x} y={allowedY} width={barW} height={allowedH} rx={2} fill="var(--pass)">
-                            <title>{`t=${bucket.sec}s: ${bucket.allowed} allowed, ${bucket.throttled} throttled`}</title>
-                          </rect>
-                        )}
-                        {throttledH > 0 && (
-                          <rect x={x} y={throttledY} width={barW} height={throttledH} rx={2} fill="var(--fail)">
-                            <title>{`t=${bucket.sec}s: ${bucket.allowed} allowed, ${bucket.throttled} throttled`}</title>
-                          </rect>
-                        )}
-                        {(idx % Math.max(1, Math.floor(selectedResult.timeline.length / 16)) === 0 || idx === selectedResult.timeline.length - 1) && (
-                          <text x={x + barW / 2} y={svgHeight - 12} textAnchor="middle" fontSize={10} fill="var(--muted)">{bucket.sec}s</text>
-                        )}
-                      </g>
-                    );
-                  })}
-                </svg>
-              </div>
+                </div>
+              ) : (
+                <div className="chart-box">
+                  <svg
+                    viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+                    width="100%"
+                    style={{ maxWidth: '100%', minWidth: 520, height: 'auto', display: 'block' }}
+                    role="img"
+                    aria-label={`${selectedResult.name} allowed versus throttled request counts per second`}
+                  >
+                    {Array.from(new Set([0, 0.25, 0.5, 0.75, 1].map((frac) => Math.round(maxBucket * frac)))).map((tickVal) => {
+                      const y = padT + plotH * (1 - tickVal / maxBucket);
+                      return (
+                        <g key={tickVal}>
+                          <line x1={padL} y1={y} x2={svgWidth - padR} y2={y} stroke="var(--border)" strokeDasharray={tickVal === 0 ? undefined : '3 3'} />
+                          <text x={padL - 6} y={y + 4} textAnchor="end" fontSize={10} fill="var(--muted)">{tickVal}</text>
+                        </g>
+                      );
+                    })}
+                    {selectedResult.timeline.map((bucket, idx) => {
+                      const x = padL + idx * barStep + (barStep - barW) / 2;
+                      const allowedH = (bucket.allowed / maxBucket) * plotH;
+                      const throttledH = (bucket.throttled / maxBucket) * plotH;
+                      const allowedY = padT + plotH - allowedH;
+                      const throttledY = allowedY - throttledH;
+                      const isWindowEdge = bucket.sec > 0 && bucket.sec % policy.windowSec === 0;
+                      return (
+                        <g key={bucket.sec}>
+                          {isWindowEdge && (
+                            <line x1={padL + idx * barStep} y1={padT} x2={padL + idx * barStep} y2={padT + plotH} stroke="var(--warn)" strokeWidth={1.5} strokeDasharray="4 3" />
+                          )}
+                          {allowedH > 0 && (
+                            <rect x={x} y={allowedY} width={barW} height={allowedH} rx={2} fill="var(--pass)">
+                              <title>{`t=${bucket.sec}s: ${bucket.allowed} allowed, ${bucket.throttled} throttled`}</title>
+                            </rect>
+                          )}
+                          {throttledH > 0 && (
+                            <rect x={x} y={throttledY} width={barW} height={throttledH} rx={2} fill="var(--fail)">
+                              <title>{`t=${bucket.sec}s: ${bucket.allowed} allowed, ${bucket.throttled} throttled`}</title>
+                            </rect>
+                          )}
+                          {(idx % Math.max(1, Math.floor(selectedResult.timeline.length / 16)) === 0 || idx === selectedResult.timeline.length - 1) && (
+                            <text x={x + barW / 2} y={svgHeight - 12} textAnchor="middle" fontSize={10} fill="var(--muted)">{bucket.sec}s</text>
+                          )}
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+              )}
               <p className="muted" style={{ marginBottom: 0 }}>
                 Dashed amber lines mark Fixed Window reset edges (every {policy.windowSec}s). {selectedResult.summary}
               </p>
@@ -406,7 +499,7 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
 
             <div className="card">
               <div className="card-head">
-                <h2 className="card-title">Paste Custom CSV / JSON Trace</h2>
+                <h2 className="card-title">Paste CSV / JSON / Access Log</h2>
                 {useCustomTrace && (
                   <button type="button" className="btn small" onClick={() => setUseCustomTrace(false)}>
                     Reset to Preset
@@ -415,7 +508,7 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
               </div>
               <textarea
                 className="textarea"
-                placeholder={'timeSec,clientId,label\n9.5,client-a,burst\n9.6,client-a,burst\n10.1,client-a,edge'}
+                placeholder={'timeSec,clientId,label\n9.5,client-a,burst\n\n# Or Nginx CLF:\n10.0.0.1 - - [29/Dec/2026:11:00:01 +0000] "GET /api HTTP/1.1" 200'}
                 value={customTraceText}
                 onChange={(e) => setCustomTraceText(e.target.value)}
               />
@@ -485,7 +578,7 @@ npx burstproof compile --target nginx --limit ${policy.limit} --window ${policy.
       </main>
 
       <footer className="footer-note">
-        BurstProof · 100% deterministic, zero-AI, browser-local rate-limit simulator &amp; edge compiler · MIT License
+        BurstProof v1.1.0 · 100% deterministic, zero-AI, browser-local rate-limit simulator &amp; edge compiler · MIT License
       </footer>
     </div>
   );

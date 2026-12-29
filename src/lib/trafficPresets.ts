@@ -92,8 +92,41 @@ export function parseCustomTrace(raw: string): RequestEvent[] {
     });
   }
 
+  // Auto-detect Nginx/Apache CLF timestamps ([29/Dec/2026:11:00:01 +0000]) or ISO access log lines
   const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 0) return [];
+  const clfRe = /^(\S+)\s+.*\[(\d{2})\/([A-Za-z]{3})\/(\d{4}):(\d{2}):(\d{2}):(\d{2})\s+([+-]\d{4})\]/;
+  const isoLineRe = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)/;
+  if (lines.some((l) => clfRe.test(l) || (!l.includes(',') && isoLineRe.test(l)))) {
+    const months: Record<string, string> = { Jan: '01', Feb: '02', Mar: '03', Apr: '04', May: '05', Jun: '06', Jul: '07', Aug: '08', Sep: '09', Oct: '10', Nov: '11', Dec: '12' };
+    const parsedLogs: { ms: number; clientId: string }[] = [];
+    for (const l of lines) {
+      const m = l.match(clfRe);
+      if (m) {
+        const tz = `${m[8].slice(0, 3)}:${m[8].slice(3)}`;
+        const iso = `${m[4]}-${months[m[3]] ?? '01'}-${m[2]}T${m[5]}:${m[6]}:${m[7]}${tz}`;
+        const ms = Date.parse(iso);
+        if (Number.isFinite(ms)) parsedLogs.push({ ms, clientId: m[1] });
+        continue;
+      }
+      const mi = l.match(isoLineRe);
+      if (mi) {
+        const ms = Date.parse(mi[1]);
+        const ipM = l.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
+        if (Number.isFinite(ms)) parsedLogs.push({ ms, clientId: ipM ? ipM[1] : 'default' });
+      }
+    }
+    if (parsedLogs.length > 0) {
+      const t0 = Math.min(...parsedLogs.map((p) => p.ms));
+      return parsedLogs.map((p, idx) => ({
+        id: idx + 1,
+        timeSec: Number(((p.ms - t0) / 1000).toFixed(3)),
+        clientId: p.clientId,
+        label: 'Access log',
+      }));
+    }
+  }
+
   const firstCols = lines[0].split(',').map((c) => c.trim().toLowerCase());
   const hasHeader = Number.isNaN(Number(firstCols[0])) && firstCols.some((c) => c.includes('time') || c === 't' || c.includes('client'));
   const dataLines = hasHeader ? lines.slice(1) : lines;

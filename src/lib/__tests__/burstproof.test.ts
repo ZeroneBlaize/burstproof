@@ -3,6 +3,7 @@ import {
   runFixedWindow,
   runLeakyBucketGCRA,
   runSlidingWindowCounter,
+  runSlidingWindowLog,
   runTokenBucket,
   simulateAll,
 } from '../rateLimitEngine';
@@ -80,11 +81,52 @@ describe('BurstProof rate-limit engine', () => {
 
   it('compiles valid Nginx, Cloudflare, Envoy and Redis Lua configs', () => {
     const all = compileAllEdgeConfigs({ limit: 10, windowSec: 10, burst: 2, keyLabel: 'api' });
-    expect(all).toHaveLength(4);
+    expect(all.length).toBeGreaterThanOrEqual(4);
     expect(compileEdgeConfig('nginx', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('limit_req_zone');
     expect(compileEdgeConfig('cloudflare', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('requests_per_period');
     expect(compileEdgeConfig('envoy', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('max_tokens: 12');
     expect(compileEdgeConfig('redis', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('redis.call("GET"');
+  });
+
+  it('compiles Traefik RateLimit YAML and HAProxy stick-table configs', () => {
+    const all = compileAllEdgeConfigs({ limit: 10, windowSec: 10, burst: 2, keyLabel: 'api' });
+    expect(all).toHaveLength(6);
+    expect(compileEdgeConfig('traefik', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('rateLimit:');
+    expect(compileEdgeConfig('haproxy', { limit: 10, windowSec: 10, burst: 2 }).code).toContain('stick-table');
+  });
+
+  it('guarantees zero boundary leaks under Exact Sliding Window Log', () => {
+    const res = runSlidingWindowLog(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0 });
+    expect(res.maxRollingWindowCount).toBeLessThanOrEqual(10);
+    expect(res.boundaryLeak).toBe(0);
+    expect(res.hasLeak).toBe(false);
+  });
+
+  it('isolates noisy neighbors with per_client key scope', () => {
+    const g = runSlidingWindowLog(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0, scope: 'global' });
+    const p = runSlidingWindowLog(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0, scope: 'per_client' });
+    expect(p.allowed).toBeGreaterThanOrEqual(g.allowed);
+    expect(p.fairnessIndex).toBeGreaterThan(g.fairnessIndex);
+  });
+
+  it('models deterministic 429 retry loops (immediate vs exp_jitter)', () => {
+    const none = runFixedWindow(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0, retryMode: 'none' });
+    const imm = runFixedWindow(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0, retryMode: 'immediate' });
+    const exp = runFixedWindow(boundaryPreset.events, { limit: 10, windowSec: 10, burst: 0, retryMode: 'exp_jitter' });
+    expect(imm.total).toBeGreaterThan(none.total);
+    expect(exp.total).toBeGreaterThan(none.total);
+  });
+
+  it('parses Nginx CLF access log lines into relative timeSec events', () => {
+    const clf = [
+      '10.0.0.1 - - [29/Dec/2026:11:00:01 +0000] "GET /api/a HTTP/1.1" 200 120',
+      '10.0.0.2 - - [29/Dec/2026:11:00:03 +0000] "GET /api/b HTTP/1.1" 200 120',
+    ].join('\n');
+    const parsed = parseCustomTrace(clf);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0].timeSec).toBe(0);
+    expect(parsed[1].timeSec).toBe(2);
+    expect(parsed[1].clientId).toBe('10.0.0.2');
   });
 
   it('flags boundary-2x scenario as WARN or FAIL in aggregate simulation report', () => {
